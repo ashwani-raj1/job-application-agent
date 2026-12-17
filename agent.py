@@ -39,16 +39,145 @@ def decode_part(part):
     return '\n'.join(decode_part(p) for p in (plain or parts) if not p.get('filename'))
 
 state={'last_check':'not_configured'}
+
+# Independent, rate-limited discovery. Listings are leads, not authorization to
+# email a guessed address. Preserve the publisher's original application link.
+import urllib.request
+import urllib.parse
+from datetime import timedelta
+
+DISCOVERY_SOURCES = {
+    'jobicy': 3600,
+    'himalayas': 86400,
+    'brave_public_posts': 3600,
+}
+SEARCH_TERMS = ['software developer internship', 'react intern', 'mern intern',
+                'full stack intern', 'frontend junior', 'backend junior', 'devops intern']
+
+def public_json(url, params=None, headers=None):
+    if params:
+        url += '?' + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={'Accept':'application/json',
+        'User-Agent':'JobApplicationAgent/1.1 (personal job discovery)', **(headers or {})})
+    with urllib.request.urlopen(req, timeout=20) as response:
+        raw=response.read(4*1024*1024+1)
+        if len(raw)>4*1024*1024: raise ValueError('Discovery response exceeds limit')
+        return json.loads(raw)
+
+def clean_text(x):
+    if isinstance(x,list): x=' '.join(map(str,x))
+    return BeautifulSoup(str(x or ''),'html.parser').get_text(' ',strip=True)
+
+def date_utc(value):
+    try:
+        if isinstance(value,(int,float)):
+            return datetime.fromtimestamp(value,tz=timezone.utc)
+        d=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+        return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
+    except (ValueError,TypeError,OverflowError): return None
+
+def normalize_lead(source, job):
+    if source=='jobicy':
+        title=clean_text(job.get('jobTitle'))
+        company=clean_text(job.get('companyName'))
+        description=clean_text(job.get('jobDescription') or job.get('jobExcerpt'))
+        location=clean_text(job.get('jobGeo'))
+        if not re.search(r'anywhere|worldwide|global|india',location,re.I): return None
+        level=clean_text(job.get('jobLevel'))+' '+clean_text(job.get('jobType'))
+        url=job.get('url'); date=date_utc(job.get('pubDate'))
+        paid=bool(job.get('salaryMin') or job.get('salaryMax')) or bool(PAID.search(description))
+    elif source=='himalayas':
+        title=clean_text(job.get('title'))
+        company=clean_text(job.get('companyName'))
+        description=clean_text(job.get('description') or job.get('excerpt'))
+        countries=job.get('locationRestrictions') or []
+        if countries and not any(re.fullmatch(r'IN|India',clean_text(x),re.I) for x in countries): return None
+        location=clean_text(countries) or 'Worldwide'
+        level=clean_text(job.get('seniority'))+' '+clean_text(job.get('employmentType'))
+        url=job.get('applicationLink'); date=date_utc(job.get('pubDate'))
+        expiry=date_utc(job.get('expiryDate'))
+        if expiry and expiry<datetime.now(timezone.utc): return None
+        paid=bool(job.get('minSalary') or job.get('maxSalary')) or bool(PAID.search(description))
+    else:
+        title=clean_text(job.get('title')); company=''
+        description=clean_text(job.get('description'))
+        location='Unverified'; level=''
+        url=job.get('url'); date=date_utc(job.get('page_age'))
+        paid=bool(PAID.search(description+' '+title))
+    if not isinstance(url,str) or urllib.parse.urlsplit(url).scheme!='https': return None
+    if not title or not ROLES.search(title+' '+description[:500]): return None
+    if not LEVEL.search(title+' '+level+' '+description[:1500]): return None
+    if re.search(r'\bsenior\b|\bstaff\b|\bprincipal\b|\blead developer\b|\bmanager\b',title,re.I): return None
+    if BAD.search(title+' '+description): return None
+    if date and datetime.now(timezone.utc)-date>timedelta(days=7): return None
+    if source=='brave_public_posts' and not LOCATION.search(title+' '+description): return None
+    return {'_id':hashlib.sha256(url.encode()).hexdigest(),'source':source,
+        'title':title[:300],'company':company[:200],'location':location[:200],
+        'url':url,'published_at':date,'paid_evidence':paid,
+        'status':'review_application_link' if paid else 'verify_compensation',
+        'excerpt':description[:2000],'discovered_at':datetime.now(timezone.utc)}
+
+def discover_public_jobs(db):
+    counts={}; failures=[]; now=datetime.now(timezone.utc)
+    for source, interval in DISCOVERY_SOURCES.items():
+        if source=='brave_public_posts' and not os.getenv('BRAVE_SEARCH_API_KEY'):
+            counts[source]='key_required'; continue
+        # Persist rate limits across restarts. No polling cached feeds every 15 min.
+        lock=db.discovery_runs.find_one({'_id':source})
+        if lock and lock.get('last_attempt'):
+            last=lock['last_attempt'].replace(tzinfo=timezone.utc)
+            if (now-last).total_seconds()<interval:
+                counts[source]='cached'; continue
+        db.discovery_runs.update_one({'_id':source},{'$set':{'last_attempt':now}},upsert=True)
+        try:
+            if source=='jobicy':
+                jobs=public_json('https://jobicy.com/api/v2/remote-jobs',
+                   {'count':100,'industry':'engineering'}).get('jobs',[])
+            elif source=='himalayas':
+                jobs=[]
+                for term in ('intern','junior'):
+                    jobs.extend(public_json('https://himalayas.app/jobs/api/search',
+                      {'q':term,'country':'IN','sort':'recent'}).get('jobs',[]))
+            else:
+                term=SEARCH_TERMS[int(now.timestamp()//3600)%len(SEARCH_TERMS)]
+                jobs=public_json('https://api.search.brave.com/res/v1/web/search',
+                    {'q':'site:linkedin.com/posts/ '+term+' hiring India remote resume email',
+                     'freshness':'pw','count':20},
+                    {'X-Subscription-Token':os.environ['BRAVE_SEARCH_API_KEY']}).get('web',{}).get('results',[])
+            added=0; matched=0
+            for job in jobs:
+                lead=normalize_lead(source,job)
+                if not lead: continue
+                matched+=1
+                update=db.public_job_leads.update_one({'_id':lead['_id']},
+                    {'$setOnInsert':lead,'$set':{'last_seen_at':now}},upsert=True)
+                if update.upserted_id: added+=1
+            db.discovery_runs.update_one({'_id':source},{'$set':{
+                'last_success':now,'matched':matched,'new':added,'error':None}})
+            counts[source]={'matched':matched,'new':added}
+            logging.info('Public discovery %s: scanned=%d matched=%d new=%d',source,len(jobs),matched,added)
+        except Exception as exc:
+            failures.append(source)
+            db.discovery_runs.update_one({'_id':source},{'$set':{'error':type(exc).__name__}})
+            logging.warning('Public discovery %s failed: %s',source,type(exc).__name__)
+    state['public_discovery']=counts
+    state['public_discovery_errors']=failures
+    state['public_leads_total']=db.public_job_leads.count_documents({})
+
 def run_once():
-    if not all(os.getenv(k) for k in ('GMAIL_TOKEN_JSON','MONGODB_URI')):
-        state['last_check']='missing_configuration'
+    if not os.getenv('MONGODB_URI'):
+        state['last_check']='missing_database'
+        return
+    db=MongoClient(os.environ['MONGODB_URI'],serverSelectionTimeoutMS=10000).get_default_database(default='job_agent')
+    db.command('ping')
+    state['mongo_ready']=True
+    discover_public_jobs(db)
+    if not os.getenv('GMAIL_TOKEN_JSON'):
+        state['last_check']='public_discovery_only'
         return
     creds = Credentials.from_authorized_user_info(json.loads(os.environ['GMAIL_TOKEN_JSON']), ['https://www.googleapis.com/auth/gmail.readonly','https://www.googleapis.com/auth/gmail.send'])
     if not creds.valid: creds.refresh(Request())
     service=build('gmail','v1',credentials=creds,cache_discovery=False)
-    db=MongoClient(os.environ['MONGODB_URI'],serverSelectionTimeoutMS=10000).get_default_database(default='job_agent')
-    db.command('ping')
-    state['mongo_ready']=True
     coll=db.applications
     dry=os.getenv('AUTO_SEND','false').lower()!='true'
     resume=Path(os.environ.get('RESUME_PATH','/app/resume.pdf'))
@@ -116,4 +245,4 @@ async def lifespan(app):
     task.cancel()
 app=FastAPI(lifespan=lifespan)
 @app.get('/health')
-def health(): return {'service':'job-agent','auto_send':os.getenv('AUTO_SEND','false').lower()=='true','last_check':state['last_check'],'mongo_ready':state.get('mongo_ready',False),'gmail_ready':state.get('gmail_ready',False),'resume_ready':state.get('resume_ready',False)}
+def health(): return {'service':'job-agent','auto_send':os.getenv('AUTO_SEND','false').lower()=='true','last_check':state['last_check'],'mongo_ready':state.get('mongo_ready',False),'gmail_ready':state.get('gmail_ready',False),'resume_ready':state.get('resume_ready',False),'public_discovery':state.get('public_discovery',{}),'public_discovery_errors':state.get('public_discovery_errors',[]),'public_leads_total':state.get('public_leads_total',0)}
