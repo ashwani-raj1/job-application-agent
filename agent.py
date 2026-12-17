@@ -48,12 +48,28 @@ def run_once():
     service=build('gmail','v1',credentials=creds,cache_discovery=False)
     db=MongoClient(os.environ['MONGODB_URI'],serverSelectionTimeoutMS=10000).get_default_database(default='job_agent')
     db.command('ping')
+    state['mongo_ready']=True
     coll=db.applications
     dry=os.getenv('AUTO_SEND','false').lower()!='true'
     resume=Path(os.environ.get('RESUME_PATH','/app/resume.pdf'))
-    if not dry and (not resume.is_file() or not resume.read_bytes().startswith(b'%PDF-')): raise RuntimeError('Verified PDF resume required')
+    resume_bytes=resume.read_bytes() if resume.is_file() else b''
+    resume_id=os.getenv('RESUME_GMAIL_MESSAGE_ID')
+    if resume_id:
+        source=service.users().messages().get(userId='me',id=resume_id,format='full').execute()
+        def pdf_parts(part):
+            if part.get('mimeType')=='application/pdf' and part.get('filename'):
+                yield part
+            for child in part.get('parts',[]): yield from pdf_parts(child)
+        parts=list(pdf_parts(source['payload']))
+        if len(parts)!=1: raise RuntimeError('Expected one private resume attachment')
+        body=parts[0].get('body',{})
+        data=body.get('data') or service.users().messages().attachments().get(userId='me',messageId=resume_id,id=body['attachmentId']).execute()['data']
+        resume_bytes=base64.urlsafe_b64decode(data+'='*(-len(data)%4))
+    state['resume_ready']=resume_bytes.startswith(b'%PDF-')
+    if not dry and not state['resume_ready']: raise RuntimeError('Verified PDF resume required')
     query=os.getenv('GMAIL_QUERY','newer_than:2d (from:linkedin.com OR label:job-leads)')
     rows=service.users().messages().list(userId='me',q=query,maxResults=100).execute().get('messages',[])
+    state['gmail_ready']=True
     sent=0
     for row in rows:
         if sent>=5: break
@@ -75,7 +91,7 @@ def run_once():
         except DuplicateKeyError: continue
         msg=EmailMessage(); msg['To']=recipient; msg['Subject']=f'Application for {role.title()} opportunity – {os.getenv("APPLICANT_NAME","Ashwani Raj")}'
         msg.set_content(f'Dear Hiring Team,\n\nI am writing to express my interest in your {role} opportunity. Please find my resume attached for your consideration. I would welcome the chance to discuss how my skills and projects align with your requirements.\n\nThank you for your time.\n\nRegards,\n{os.getenv("APPLICANT_NAME","Ashwani Raj")}')
-        msg.add_attachment(resume.read_bytes(),maintype='application',subtype='pdf',filename='Ashwani_Raj_Resume.pdf')
+        msg.add_attachment(resume_bytes,maintype='application',subtype='pdf',filename='Ashwani_Raj_Resume.pdf')
         try:
             result=service.users().messages().send(userId='me',body={'raw':base64.urlsafe_b64encode(msg.as_bytes()).decode()}).execute()
             coll.update_one({'_id':key},{'$set':{'status':'sent','gmail_id':result['id']}}); sent+=1
@@ -100,4 +116,4 @@ async def lifespan(app):
     task.cancel()
 app=FastAPI(lifespan=lifespan)
 @app.get('/health')
-def health(): return {'service':'job-agent','auto_send':os.getenv('AUTO_SEND','false').lower()=='true','last_check':state['last_check']}
+def health(): return {'service':'job-agent','auto_send':os.getenv('AUTO_SEND','false').lower()=='true','last_check':state['last_check'],'mongo_ready':state.get('mongo_ready',False),'gmail_ready':state.get('gmail_ready',False),'resume_ready':state.get('resume_ready',False)}
